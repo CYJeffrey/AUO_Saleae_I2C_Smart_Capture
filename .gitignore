@@ -12,3 +12,6 @@
 *.zip
 
 # .gitignore
+# Python bytecode cache
+__pycache__/
+*.pyc
