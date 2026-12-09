@@ -41,14 +41,37 @@
 #      I2C_Read      : 第一個讀回 byte
 #    沒有任何 data byte 的交易 Cmd ID 顯示為 "--"。
 #    在 Logic2 Data Table 搜尋 "cmd_id" 欄位 (例如 0x20) 即可只看同一個命令。
+#
+#  Clock Stretch (SCL 被拉低超過正常時間)：
+#    HLA 只拿得到 I2C Analyzer 的 frame，拿不到原始 SCL 波形，因此以 frame 的時間
+#    搭配設定的 SCL 頻率 (T = 1 / f) 推算「比正常多出來的 SCL low 時間」：
+#
+#        |<-- address / data frame -->|          |<-- 下一個 frame ...
+#        | b7 b6 ... b0 [stretch①] ACK|[stretch②]| b7 ...
+#                                     ^          ^
+#                                   frame end    next frame start
+#
+#      ① frame 內 (第 8 bit 之後、ACK 之前)：frame 長度 - 8.5T
+#      ② frame 之間 (ACK 之後、下一個 byte 之前)：間隔 - 0.5T
+#      ③ 最後一個 byte 之後、STOP / repeated START 之前：間隔 - 1.5T (SCL low + STOP / Sr 的 setup 時間)
+#    每一段多出來的時間若大於 0.5T 才算一次 clock stretch (濾掉 duty / 量測誤差)。
+#    每筆交易輸出：
+#      stretch_total_us : 這筆交易所有 clock stretch 的累計時間
+#      stretch_max_us   : 這筆交易中單次最長的 clock stretch
+#      stretch_count    : 這筆交易 clock stretch 的次數
+#    注意：這是「估算值」，SCL 頻率設定要接近實際值；duty 不是 50% 時每段約有
+#          ±(實際 low - 0.5T) 的誤差。
 # =====================================================================================
 import os
-from saleae.analyzers import HighLevelAnalyzer, AnalyzerFrame, StringSetting, ChoicesSetting
+from saleae.analyzers import (HighLevelAnalyzer, AnalyzerFrame, StringSetting, ChoicesSetting,
+                              NumberSetting)
 
 # 版本號，會寫入輸出檔表頭，發版時請與 extension.json 的 version 一起更新
 VERSION = '00.06'
 # 使用者未指定輸出檔路徑時使用的預設檔案
 DEFAULT_OUTPUT_FILE = r'D:\total_periods.txt'
+# 使用者未設定 SCL 頻率 (或設為 0) 時使用的預設值 (kHz)
+DEFAULT_SCL_KHZ = 400
 
 # ---- HLA 模式 (對應設定下拉選單的字串，不可隨意更改，否則已存的設定會失效) ----
 MODE_DIAGNOSIS = 'Diagnosis-Mode'
@@ -63,7 +86,8 @@ KIND_OTHER = 'I2C_Other'            # 其他組合 (例如先讀後寫、或多�
 
 # 交易 frame 在波形上共用的顯示格式，{{data.xxx}} 會帶入 AnalyzerFrame 的 data 欄位
 _TRANSACTION_FORMAT = ('{{data.addr}} CMD={{data.cmd_id}} dur={{data.duration_us}}us '
-                       'gap={{data.gap_us}}us period={{data.period_us}}us')
+                       'gap={{data.gap_us}}us period={{data.period_us}}us '
+                       'stretch={{data.stretch_total_us}}/{{data.stretch_max_us}}us')
 
 
 def _seconds(delta):
@@ -102,6 +126,22 @@ class _Transaction:
         #  'last_end': GraphTime} 該階段最後一個 frame (address 或 data) 的結束時間
         self.phases = []
         self.repeated_start_time = None     # 第一個 repeated START 的時間點 (沒有則為 None)
+        # ---- clock stretch 統計 ----
+        self.last_byte_end = None           # 上一個 address / data frame 的結束時間 (= ACK 後 SCL 下降)
+        self.stretch_total = 0.0            # 累計 clock stretch 時間 (秒)
+        self.stretch_max = 0.0              # 單次最長 clock stretch (秒)
+        self.stretch_count = 0              # clock stretch 次數
+
+    def add_stretch(self, excess, threshold):
+        '''
+        記錄一段「比正常多出來的 SCL low 時間」(秒)。
+        超過 threshold 才算一次 clock stretch，避免把 duty 誤差當成 stretch。
+        '''
+        if excess > threshold:
+            self.stretch_total += excess
+            self.stretch_count += 1
+            if excess > self.stretch_max:
+                self.stretch_max = excess
 
     def add_address(self, frame):
         '''收到 address frame：記錄位址 / ACK 狀態，並開始一個新的階段。'''
@@ -166,6 +206,9 @@ class Hla(HighLevelAnalyzer):
     my_string_setting = StringSetting(label=f'Output file (empty = {DEFAULT_OUTPUT_FILE})')
     my_choices_setting = ChoicesSetting(choices=(MODE_CAPTURE, MODE_DIAGNOSIS, MODE_UPDATE),
                                         label='Mode')
+    # 正常的 SCL 頻率 (kHz)，用來推算 clock stretch；未設定或 0 時使用 DEFAULT_SCL_KHZ
+    my_number_setting = NumberSetting(min_value=0, max_value=5000,
+                                      label=f'SCL frequency kHz (0 = {DEFAULT_SCL_KHZ})')
 
     # ---- 輸出 frame 的類型與顯示格式 ----
     # 在 class 層級還拿不到使用者設定值，無法依模式切換，所以把所有模式會用到的類型都列出來。
@@ -190,6 +233,15 @@ class Hla(HighLevelAnalyzer):
         self.count = 0                   # 已完成的交易數量 (輸出檔的 No 欄位)
         self.first_start_time = None     # 第一筆交易的 START，輸出檔 RelStart(s) 以此為 0
 
+        # ---- clock stretch 推算用的正常 SCL 週期 ----
+        try:
+            scl_khz = float(self.my_number_setting or 0) or DEFAULT_SCL_KHZ
+        except (TypeError, ValueError):
+            scl_khz = DEFAULT_SCL_KHZ    # 設定值無法解析時使用預設值
+        self.scl_khz = scl_khz
+        self.scl_period = 1.0 / (scl_khz * 1000.0)   # T (秒)
+        self.stretch_threshold = 0.5 * self.scl_period  # 多出 0.5T 以上才算 stretch
+
         # ---- 開啟輸出檔 ----
         # 只在初始化時開一次 (覆寫舊內容)，之後每筆交易寫入後 flush，
         # 這樣即使 Logic2 沒有正常結束 HLA，資料也已經寫進檔案。
@@ -207,7 +259,8 @@ class Hla(HighLevelAnalyzer):
             self.file.write('******************/\n')
             # CSV 欄位名稱
             self.file.write('No,Type,Addr,CmdID,RelStart(s),Duration(us),Gap(us),Period(us),'
-                            'Turnaround(us),WriteData,ReadData,AddrNACK\n')
+                            'Turnaround(us),StretchTotal(us),StretchMax(us),StretchCount,'
+                            'WriteData,ReadData,AddrNACK\n')
             self.file.flush()
         except OSError as e:
             # 無法寫檔 (路徑不存在、權限不足、檔案被 Excel 鎖住...) 時不要讓 HLA 當掉，
@@ -216,14 +269,16 @@ class Hla(HighLevelAnalyzer):
             self.file = None
 
         # 印到 Logic2 的 HLA Terminal，方便確認目前設定
-        print('Settings:', self.mode, self.file_path)
+        print('Settings:', self.mode, self.file_path, f'SCL={self.scl_khz:g}kHz')
         print('Author   : Chengyu Chen ')
         print(f'Version  : Ver.{VERSION} ')
 
     def __del__(self):
         '''HLA 被釋放時關閉輸出檔。'''
-        if self.file:
-            self.file.close()
+        # __init__ 中途失敗時 self.file 可能還不存在，所以用 getattr
+        f = getattr(self, 'file', None)
+        if f:
+            f.close()
 
     # ------------------------------------------------------------------ helpers
     def _finish_transaction(self, stop_frame):
@@ -251,6 +306,13 @@ class Hla(HighLevelAnalyzer):
         if t.kind == KIND_WRITE_READ and t.repeated_start_time is not None:
             turnaround = _us(t.repeated_start_time - t.phases[0]['last_end'])
 
+        # clock stretch：最後一個 byte 之後到 STOP 之前 (③)，正常約 1.5T (low + setup)
+        if t.last_byte_end is not None:
+            t.add_stretch(_seconds(stop_frame.start_time - t.last_byte_end) - 1.5 * self.scl_period,
+                          self.stretch_threshold)
+        stretch_total = round(t.stretch_total * 1e6, 3)
+        stretch_max = round(t.stretch_max * 1e6, 3)
+
         # 記錄這筆的 START / STOP，給下一筆交易計算 gap / period 用
         self.prev_start_time = t.start_time
         self.prev_stop_time = end_time
@@ -270,7 +332,8 @@ class Hla(HighLevelAnalyzer):
             # RelStart：相對於第一筆交易的開始時間 (秒)
             rel_start = _seconds(t.start_time - self.first_start_time)
             self.file.write(f'{self.count},{t.kind},{addr},{cmd_id},{rel_start:.9f},{duration},{gap},{period},'
-                            f'{turnaround},{write_data},{read_data},{t.addr_nack}\n')
+                            f'{turnaround},{stretch_total},{stretch_max},{t.stretch_count},'
+                            f'{write_data},{read_data},{t.addr_nack}\n')
             self.file.flush()
 
         # ---- 依模式產生波形上的 frame ----
@@ -292,6 +355,9 @@ class Hla(HighLevelAnalyzer):
                 'gap_us': gap,                      # 與前一筆的閒置間隔
                 'period_us': period,                # 與前一筆的週期
                 'turnaround_us': turnaround,        # WriteRead 寫->讀轉換時間 (其他類型為 0)
+                'stretch_total_us': stretch_total,  # clock stretch 累計時間 (估算)
+                'stretch_max_us': stretch_max,      # 單次最長 clock stretch (估算)
+                'stretch_count': t.stretch_count,   # clock stretch 次數
                 'write_data': write_data,           # 寫入的 byte
                 'read_data': read_data,             # 讀回的 byte
                 'write_len': len(t.write_data),     # 寫入 byte 數
@@ -314,20 +380,39 @@ class Hla(HighLevelAnalyzer):
             if self.transaction is None:
                 # 一般 START：開始一筆新交易
                 self.transaction = _Transaction(frame.start_time)
-            elif self.transaction.repeated_start_time is None:
-                # 交易尚未 STOP 又收到 START = repeated START (WriteRead 的寫讀切換點)
-                # 只記錄第一個 repeated START
-                self.transaction.repeated_start_time = frame.start_time
+            else:
+                t = self.transaction
+                if t.repeated_start_time is None:
+                    # 交易尚未 STOP 又收到 START = repeated START (WriteRead 的寫讀切換點)
+                    # 只記錄第一個 repeated START
+                    t.repeated_start_time = frame.start_time
+                # clock stretch：最後一個 byte 之後到 repeated START 之前 (③)，正常約 1.5T (low + setup)
+                if t.last_byte_end is not None:
+                    t.add_stretch(_seconds(frame.start_time - t.last_byte_end) - 1.5 * self.scl_period,
+                                  self.stretch_threshold)
+                    t.last_byte_end = None   # Sr 後的 address 不再跟前一個 byte 比較間隔
 
-        elif frame.type == 'address':
+        elif frame.type in ('address', 'data'):
             if self.transaction is None:
+                if frame.type == 'data':
+                    return None
                 # capture 從交易中間開始、漏掉 START 的情況，以 address 時間當作交易開始
                 self.transaction = _Transaction(frame.start_time)
-            self.transaction.add_address(frame)
+            t = self.transaction
 
-        elif frame.type == 'data':
-            if self.transaction is not None:
-                self.transaction.add_data(frame)
+            # clock stretch ②：上一個 byte 的 ACK 之後到這個 byte 開始，正常約 0.5T
+            if t.last_byte_end is not None:
+                t.add_stretch(_seconds(frame.start_time - t.last_byte_end) - 0.5 * self.scl_period,
+                              self.stretch_threshold)
+            # clock stretch ①：這個 byte frame 內 (第 8 bit 之後、ACK 之前)，正常 frame 長度約 8.5T
+            t.add_stretch(_seconds(frame.end_time - frame.start_time) - 8.5 * self.scl_period,
+                          self.stretch_threshold)
+            t.last_byte_end = frame.end_time
+
+            if frame.type == 'address':
+                t.add_address(frame)
+            else:
+                t.add_data(frame)
 
         elif frame.type == 'stop':
             # STOP：結算並回傳這筆交易的 frame

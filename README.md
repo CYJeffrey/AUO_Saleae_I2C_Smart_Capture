@@ -32,5 +32,11 @@ Ver.00.06
    - addr / write_data / read_data / write_len / read_len / addr_nack
    Filter the Logic2 data table by type (e.g. "I2C_WriteRead") to look at one kind only.
 2. Output file is set by the string setting (empty = D:\total_periods.txt) and is written as CSV:
-   No,Type,Addr,CmdID,RelStart(s),Duration(us),Gap(us),Period(us),Turnaround(us),WriteData,ReadData,AddrNACK
+   No,Type,Addr,CmdID,RelStart(s),Duration(us),Gap(us),Period(us),Turnaround(us),
+   StretchTotal(us),StretchMax(us),StretchCount,WriteData,ReadData,AddrNACK
 3. File is opened once and flushed per transaction (no more re-open on every frame).
+4. Clock stretch per transaction (estimated from I2C frame timing):
+   - stretch_total_us / stretch_max_us / stretch_count
+   - Set "SCL frequency kHz" to the bus's real SCL clock (0 = 400 kHz). Stretch is the SCL low
+     time beyond nominal at: inside a byte before ACK, between bytes after ACK, and before
+     STOP / repeated START. Only excess > 0.5 * SCL period is counted.
