@@ -67,7 +67,7 @@ from saleae.analyzers import (HighLevelAnalyzer, AnalyzerFrame, StringSetting, C
                               NumberSetting)
 
 # 版本號，會寫入輸出檔表頭，發版時請與 extension.json 的 version 一起更新
-VERSION = '00.06'
+VERSION = '01.00'
 # 使用者未指定輸出檔路徑時使用的預設檔案
 DEFAULT_OUTPUT_FILE = r'D:\total_periods.txt'
 # 使用者未設定 SCL 頻率 (或設為 0) 時使用的預設值 (kHz)

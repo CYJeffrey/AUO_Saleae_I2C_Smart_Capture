@@ -2,8 +2,8 @@
   "name": "IIC Latency Capture",
   "apiVersion": "1.0.0",
   "author": "Chengyu Chen",
-  "version": "0.0.6",
-  "description": "Clean the code, remove the old project redundant. Import hi2c for use",
+  "version": "1.0.0",
+  "description": "I2C transaction timing (Write / Read / WriteRead), Cmd ID and clock stretch capture",
   "extensions": {
     "I2C Smart Capture": {
       "type": "HighLevelAnalyzer",

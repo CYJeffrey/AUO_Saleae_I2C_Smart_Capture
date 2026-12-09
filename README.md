@@ -20,7 +20,7 @@ Ver.00.05
 1. Fix create file bug.
 2. Fix file write issue.
 
-Ver.00.06
+Ver.01.00
 1. Capture-Mode: one frame per I2C transaction, classified as I2C_Write / I2C_Read / I2C_WriteRead
    (repeated START). Each frame carries:
    - duration_us   : START -> STOP of this transaction
