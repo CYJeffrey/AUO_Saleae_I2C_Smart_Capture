@@ -1,212 +1,336 @@
 # High Level Analyzer
 # For more information and documentation, please go to https://support.saleae.com/extensions/high-level-analyzer-extensions
-import math
-import numpy
+#
+# =====================================================================================
+#  I2C Smart Capture
+# =====================================================================================
+#  用途：
+#    掛在 Logic2 內建的 I2C Analyzer 之上，把零散的 I2C frame (start / address / data /
+#    stop) 組成「一筆完整的 I2C 交易」，並計算每筆交易的時間資訊。
+#
+#  模式 (由 HLA 設定 "Mode" 選擇)：
+#    Capture-Mode   : 每筆交易輸出一個 frame，分類為 I2C_Write / I2C_Read / I2C_WriteRead，
+#                     並附上交易長度 (duration)、與前一筆交易的間隔 (gap / period)、
+#                     WriteRead 的 repeated START 轉換時間 (turnaround)。
+#    Diagnosis-Mode : 每筆交易輸出一個 hi2c frame，顯示 address 與所有 data byte。
+#    Update-Mode    : 保留，目前不輸出 frame (仍會寫檔)。
+#
+#  輸出檔：
+#    不論哪種模式，每筆交易都會以 CSV 格式寫入輸出檔 (預設 D:\total_periods.txt)，
+#    方便之後用 Excel 統計。
+#
+#  時間定義 (單位皆為 us)：
+#
+#        前一筆交易                          這一筆交易
+#    |S ... P|                         |S  Addr(W) Data.. Sr  Addr(R) Data.. P|
+#    ^       ^                         ^                ^ ^                   ^
+#    |       |<-------- gap ---------->|                | |                   |
+#    |<------------ period ----------->|                |-| turnaround        |
+#                                      |<------------- duration ------------->|
+#
+#    S = START, Sr = repeated START, P = STOP
+#    duration   : 這筆交易 START -> STOP
+#    gap        : 前一筆 STOP  -> 這筆 START (bus 閒置時間)
+#    period     : 前一筆 START -> 這筆 START (交易週期)
+#    turnaround : (僅 WriteRead) 寫入階段最後一個 byte 結束 -> repeated START
+#
+#  Cmd ID：
+#    每筆交易的「第一個 data byte」視為 Cmd ID，用來分類同一種命令：
+#      I2C_Write     : 第一個寫入 byte
+#      I2C_WriteRead : 第一個寫入 byte (repeated START 之前)
+#      I2C_Read      : 第一個讀回 byte
+#    沒有任何 data byte 的交易 Cmd ID 顯示為 "--"。
+#    在 Logic2 Data Table 搜尋 "cmd_id" 欄位 (例如 0x20) 即可只看同一個命令。
+# =====================================================================================
 import os
-from colorama import Fore, Back, Style, init
-from saleae.analyzers import HighLevelAnalyzer, AnalyzerFrame, StringSetting, NumberSetting, ChoicesSetting
-from saleae.range_measurements import DigitalMeasurer
-from saleae.data import GraphTimeDelta, GraphTime
-from datetime import datetime
+from saleae.analyzers import HighLevelAnalyzer, AnalyzerFrame, StringSetting, ChoicesSetting
+
+# 版本號，會寫入輸出檔表頭，發版時請與 extension.json 的 version 一起更新
+VERSION = '00.06'
+# 使用者未指定輸出檔路徑時使用的預設檔案
+DEFAULT_OUTPUT_FILE = r'D:\total_periods.txt'
+
+# ---- HLA 模式 (對應設定下拉選單的字串，不可隨意更改，否則已存的設定會失效) ----
+MODE_DIAGNOSIS = 'Diagnosis-Mode'
+MODE_UPDATE = 'Update-Mode'
+MODE_CAPTURE = 'Capture-Mode'
+
+# ---- 交易類型 (同時也是輸出 frame 的 type，可在 Logic2 Data Table 中用來篩選) ----
+KIND_WRITE = 'I2C_Write'            # 只有寫入：S Addr(W) Data... P
+KIND_READ = 'I2C_Read'              # 只有讀取：S Addr(R) Data... P
+KIND_WRITE_READ = 'I2C_WriteRead'   # 先寫後讀：S Addr(W) Data... Sr Addr(R) Data... P
+KIND_OTHER = 'I2C_Other'            # 其他組合 (例如先讀後寫、或多次 repeated START)
+
+# 交易 frame 在波形上共用的顯示格式，{{data.xxx}} 會帶入 AnalyzerFrame 的 data 欄位
+_TRANSACTION_FORMAT = ('{{data.addr}} CMD={{data.cmd_id}} dur={{data.duration_us}}us '
+                       'gap={{data.gap_us}}us period={{data.period_us}}us')
+
+
+def _seconds(delta):
+    '''GraphTimeDelta (兩個 GraphTime 相減的結果) 轉成 float 秒數。'''
+    return float(delta)
+
+
+def _us(delta):
+    '''GraphTimeDelta 轉成 us，四捨五入到小數 3 位 (即 ns 解析度)。'''
+    return round(_seconds(delta) * 1e6, 3)
+
+
+def _hex_list(values):
+    '''把 byte 數值列表轉成 "20 4F AC" 這種以空白分隔的十六進位字串。'''
+    return ' '.join(f'{v:02X}' for v in values)
+
+
+class _Transaction:
+    '''
+    暫存一筆 I2C 交易 (START ... STOP) 期間收到的所有資訊。
+
+    一筆交易可能包含多個「階段 (phase)」：每遇到一個 address frame 就開始一個新階段，
+    其後的 data byte 都屬於該階段。
+      - 一般 Write / Read：只有 1 個階段
+      - WriteRead       ：2 個階段 (寫 -> repeated START -> 讀)
+    '''
+
+    def __init__(self, start_time):
+        self.start_time = start_time        # 這筆交易 START 的時間點
+        self.address = None                 # 7-bit slave address (取最後一個 address frame)
+        self.addr_nack = False              # 任何一個 address 沒被 ACK 就標記為 True
+        # 每個 phase 的內容：
+        # {'read': bool,          True = 讀取階段, False = 寫入階段
+        #  'data': [int],         該階段收到的 data byte
+        #  'start': GraphTime,    該階段 address frame 的開始時間
+        #  'last_end': GraphTime} 該階段最後一個 frame (address 或 data) 的結束時間
+        self.phases = []
+        self.repeated_start_time = None     # 第一個 repeated START 的時間點 (沒有則為 None)
+
+    def add_address(self, frame):
+        '''收到 address frame：記錄位址 / ACK 狀態，並開始一個新的階段。'''
+        self.address = frame.data['address'][0]
+        if not frame.data.get('ack', True):
+            self.addr_nack = True
+        self.phases.append({
+            'read': bool(frame.data['read']),
+            'data': [],
+            'start': frame.start_time,
+            'last_end': frame.end_time,
+        })
+
+    def add_data(self, frame):
+        '''收到 data frame：把 byte 加到目前階段，並更新該階段的結束時間。'''
+        if not self.phases:
+            # 理論上 data 前一定有 address；若沒有 (例如 capture 從交易中間開始) 就忽略
+            return
+        phase = self.phases[-1]
+        phase['data'].append(frame.data['data'][0])
+        phase['last_end'] = frame.end_time
+
+    @property
+    def kind(self):
+        '''依各階段的讀寫方向判斷交易類型。'''
+        rw = [p['read'] for p in self.phases]
+        if rw and not any(rw):          # 全部都是寫入
+            return KIND_WRITE
+        if rw and all(rw):              # 全部都是讀取
+            return KIND_READ
+        if rw == [False, True]:         # 先寫一次、再讀一次
+            return KIND_WRITE_READ
+        return KIND_OTHER
+
+    @property
+    def cmd_id(self):
+        '''
+        Cmd ID = 這筆交易的第一個 data byte (依階段順序找第一個有資料的階段)。
+        Write / WriteRead 取第一個寫入 byte，Read 取第一個讀回 byte；沒有 data 則為 None。
+        '''
+        for p in self.phases:
+            if p['data']:
+                return p['data'][0]
+        return None
+
+    @property
+    def write_data(self):
+        '''所有寫入階段的 data byte (依順序串接)。'''
+        return [b for p in self.phases if not p['read'] for b in p['data']]
+
+    @property
+    def read_data(self):
+        '''所有讀取階段的 data byte (依順序串接)。'''
+        return [b for p in self.phases if p['read'] for b in p['data']]
+
 
 # High level analyzers must subclass the HighLevelAnalyzer class.
 class Hla(HighLevelAnalyzer):
-    # List of settings that a user can set for this High Level Analyzer.
-    my_string_setting = StringSetting()
-    my_number_setting = NumberSetting(min_value=0, max_value=100)
-    my_choices_setting = ChoicesSetting(choices=('Diagnosis-Mode','Update-Mode','Capture-Mode'))
-    # An optional list of types this analyzer produces, providing a way to customize the way frames are displayed in Logic 2.
-    if my_choices_setting == "Diagnosis-Mode":
-        result_types = {
-            'AUO_SGM_30.45': {
-                'format': 'DiagResult: {{data.input_type}}'
-            }
-        }
-    elif my_choices_setting == "Update-Mode":
-        result_types = {
-            'AUO_SGM_30.45': {
-                'format': 'UpdateResult: {{data.input_type}}'
-            }
-        }
-    else:
-        result_types = {
-            'error': {
-                'format': 'Error!'
-            },
-            'DataCapture': {
-                'format': 'Result: {{data.input_type}}'
-            },
-            'StrechCapture': {
-                'format': 'StrechTime: {{data.input_type}}'
-            },
-            "hi2c": {
-                'format': 'address: {{data.address}}; data[{{data.count}}]: [ {{data.data}} ]'
-            }
-        }
+    # ---- 使用者可在 Logic2 HLA 設定視窗調整的參數 ----
+    # 注意：變數名稱 (my_string_setting / my_choices_setting) 是設定的識別 key，
+    #       透過 MCP / Automation API 加入 HLA 時要用這個名字，改名會讓舊設定失效。
+    my_string_setting = StringSetting(label=f'Output file (empty = {DEFAULT_OUTPUT_FILE})')
+    my_choices_setting = ChoicesSetting(choices=(MODE_CAPTURE, MODE_DIAGNOSIS, MODE_UPDATE),
+                                        label='Mode')
 
-    temp_frame = None
+    # ---- 輸出 frame 的類型與顯示格式 ----
+    # 在 class 層級還拿不到使用者設定值，無法依模式切換，所以把所有模式會用到的類型都列出來。
+    result_types = {
+        KIND_WRITE: {'format': 'W ' + _TRANSACTION_FORMAT},
+        KIND_READ: {'format': 'R ' + _TRANSACTION_FORMAT},
+        KIND_WRITE_READ: {'format': 'WR ' + _TRANSACTION_FORMAT + ' turnaround={{data.turnaround_us}}us'},
+        KIND_OTHER: {'format': '? ' + _TRANSACTION_FORMAT},
+        'hi2c': {'format': 'address: {{data.address}}; data[{{data.count}}]: [ {{data.data}} ]'},
+        'error': {'format': 'Error!'},
+    }
 
     def __init__(self):
         '''
-        Initialize HLA.
-
-        Settings can be accessed using the same name used above.
+        HLA 初始化。Logic2 每次 (重新) 執行分析時都會建立新的實例，
+        此時設定值已可透過 self.my_xxx_setting 取得。
         '''
-        self.start_time = None
-        self.i2c_cmdid = None
-        self.repeat_start_mark = False
-        #if not os.path.exists(r'D:\total_periods.txt'):
-            #os.mkdir(r'D:\total_periods.txt')
-            
-        self.file_path = os.path.expanduser(r'D:\total_periods.txt')  # Change this to your desired file path
+        self.mode = self.my_choices_setting or MODE_CAPTURE
+        self.transaction = None          # 目前正在收集中的交易 (_Transaction)，不在交易中則為 None
+        self.prev_start_time = None      # 上一筆交易的 START 時間，用來算 period
+        self.prev_stop_time = None       # 上一筆交易的 STOP 時間，用來算 gap
+        self.count = 0                   # 已完成的交易數量 (輸出檔的 No 欄位)
+        self.first_start_time = None     # 第一筆交易的 START，輸出檔 RelStart(s) 以此為 0
 
-        # Open the file in write mode
-        #if not os.path.exists(r'D:\total_periods.txt'):
-        self.file = open(self.file_path, 'w')
+        # ---- 開啟輸出檔 ----
+        # 只在初始化時開一次 (覆寫舊內容)，之後每筆交易寫入後 flush，
+        # 這樣即使 Logic2 沒有正常結束 HLA，資料也已經寫進檔案。
+        self.file_path = (self.my_string_setting or '').strip() or DEFAULT_OUTPUT_FILE
+        self.file = None
+        try:
+            folder = os.path.dirname(self.file_path)
+            if folder and not os.path.isdir(folder):
+                os.makedirs(folder, exist_ok=True)
+            self.file = open(self.file_path, 'w', encoding='utf-8')
+            # 表頭
+            self.file.write('/******************\n')
+            self.file.write('*I2C Smart Capture*\n')
+            self.file.write(f'*****Ver.{VERSION}*****\n')
+            self.file.write('******************/\n')
+            # CSV 欄位名稱
+            self.file.write('No,Type,Addr,CmdID,RelStart(s),Duration(us),Gap(us),Period(us),'
+                            'Turnaround(us),WriteData,ReadData,AddrNACK\n')
+            self.file.flush()
+        except OSError as e:
+            # 無法寫檔 (路徑不存在、權限不足、檔案被 Excel 鎖住...) 時不要讓 HLA 當掉，
+            # 只是不輸出檔案，波形上的 frame 仍照常產生。
+            print(f'Cannot open output file {self.file_path}: {e}')
+            self.file = None
 
-        self.file.write(f'/******************\n')
-        self.file.write(f'*I2C Smart Capture*\n')
-        self.file.write(f'*****Ver.00.05-1*****\n')
-        self.file.write(f'******************/\n')
-
-        print("Settings:", self.my_string_setting,
-              self.my_number_setting, self.my_choices_setting)
-        print("Author   : Chengyu Chen ")
-        print("Version  : Ver.00.05-1 ")
+        # 印到 Logic2 的 HLA Terminal，方便確認目前設定
+        print('Settings:', self.mode, self.file_path)
+        print('Author   : Chengyu Chen ')
+        print(f'Version  : Ver.{VERSION} ')
 
     def __del__(self):
-        # Close the file when the analyzer is destroyed
-        self.file.close()
+        '''HLA 被釋放時關閉輸出檔。'''
+        if self.file:
+            self.file.close()
 
-    def time_delta_to_ms(self, time_delta):
-        """
-        Convert SaleaeTimeDelta to milliseconds.
-        Args:
-            time_delta (SaleaeTimeDelta): The time delta object.
-        Returns:
-            float: The time delta in milliseconds.
-        """
-        total_ms = time_delta.seconds * 1000 + time_delta.milliseconds
-        return total_ms
-    
-    def measure(self, start_time, end_time):
-        return end_time - start_time
+    # ------------------------------------------------------------------ helpers
+    def _finish_transaction(self, stop_frame):
+        '''
+        收到 STOP 時呼叫：結算這筆交易的時間資訊、寫入輸出檔，
+        並依目前模式回傳要顯示在波形上的 AnalyzerFrame (或 None)。
+        '''
+        t = self.transaction
+        self.transaction = None
+        if t is None or not t.phases:
+            # 沒有 START 或沒有任何 address 的 STOP (例如 capture 從交易中間開始)，略過
+            return None
 
+        # ---- 計算時間 (單位 us) ----
+        end_time = stop_frame.end_time
+        # duration：這筆交易 START -> STOP
+        duration = _us(end_time - t.start_time)
+        # gap：上一筆 STOP -> 這筆 START；第一筆交易沒有前一筆，記為 0
+        gap = _us(t.start_time - self.prev_stop_time) if self.prev_stop_time is not None else 0.0
+        # period：上一筆 START -> 這筆 START；第一筆交易記為 0
+        period = _us(t.start_time - self.prev_start_time) if self.prev_start_time is not None else 0.0
+        # turnaround：WriteRead 中，寫入階段最後一個 byte 結束 -> repeated START
+        # (可看出 master 在寫完 register 後多久才開始讀)
+        turnaround = 0.0
+        if t.kind == KIND_WRITE_READ and t.repeated_start_time is not None:
+            turnaround = _us(t.repeated_start_time - t.phases[0]['last_end'])
+
+        # 記錄這筆的 START / STOP，給下一筆交易計算 gap / period 用
+        self.prev_start_time = t.start_time
+        self.prev_stop_time = end_time
+        self.count += 1
+
+        # 轉成顯示用字串
+        addr = f'0x{t.address:02X}' if t.address is not None else '--'
+        cmd = t.cmd_id
+        cmd_id = f'0x{cmd:02X}' if cmd is not None else '--'
+        write_data = _hex_list(t.write_data)
+        read_data = _hex_list(t.read_data)
+
+        # ---- 寫入輸出檔 (所有模式都會寫) ----
+        if self.file:
+            if self.first_start_time is None:
+                self.first_start_time = t.start_time
+            # RelStart：相對於第一筆交易的開始時間 (秒)
+            rel_start = _seconds(t.start_time - self.first_start_time)
+            self.file.write(f'{self.count},{t.kind},{addr},{cmd_id},{rel_start:.9f},{duration},{gap},{period},'
+                            f'{turnaround},{write_data},{read_data},{t.addr_nack}\n')
+            self.file.flush()
+
+        # ---- 依模式產生波形上的 frame ----
+        if self.mode == MODE_DIAGNOSIS:
+            # Diagnosis-Mode：hi2c 格式，data 依序列出寫入 byte 再接讀取 byte
+            data = write_data if t.kind == KIND_WRITE else ' '.join(x for x in (write_data, read_data) if x)
+            return AnalyzerFrame('hi2c', t.start_time, end_time, {
+                'address': addr,
+                'data': data,
+                'count': len(t.write_data) + len(t.read_data),
+            })
+        if self.mode == MODE_CAPTURE:
+            # Capture-Mode：frame 涵蓋整筆交易 (START -> STOP)，type 即為交易類型，
+            # 以下欄位都會出現在 Logic2 Data Table 中，可排序 / 搜尋 / 匯出
+            return AnalyzerFrame(t.kind, t.start_time, end_time, {
+                'addr': addr,                       # slave address，例如 0x12
+                'cmd_id': cmd_id,                   # Cmd ID (第一個 data byte)，例如 0x20
+                'duration_us': duration,            # 交易長度
+                'gap_us': gap,                      # 與前一筆的閒置間隔
+                'period_us': period,                # 與前一筆的週期
+                'turnaround_us': turnaround,        # WriteRead 寫->讀轉換時間 (其他類型為 0)
+                'write_data': write_data,           # 寫入的 byte
+                'read_data': read_data,             # 讀回的 byte
+                'write_len': len(t.write_data),     # 寫入 byte 數
+                'read_len': len(t.read_data),       # 讀取 byte 數
+                'addr_nack': t.addr_nack,           # address 是否 NACK
+            })
+        # Update-Mode：目前不輸出 frame
+        return None
+
+    # ------------------------------------------------------------------- decode
     def decode(self, frame: AnalyzerFrame):
         '''
-        Process a frame from the input analyzer, and optionally return a single `AnalyzerFrame` or a list of `AnalyzerFrame`s.
-        The type and data values in `frame` will depend on the input analyzer.
+        Logic2 會把 I2C Analyzer 解出的每個 frame 依時間順序丟進來。
+        I2C Analyzer 的 frame type 有：start / address / data / stop。
+
+        這裡只負責「收集」，直到收到 stop 才結算整筆交易並回傳結果；
+        其餘 frame 一律回傳 None (不在波形上產生輸出)。
         '''
-        
-        if self.temp_frame is None:
-            self.temp_frame = AnalyzerFrame("error", frame.start_time, frame.end_time, {
-                "address": "error",
-                "data": "",
-                "count": 0
-            }
-            )
-
-        '''Declare Global Variables'''
-        self.file = open(self.file_path, 'a')
-
-        if self.my_choices_setting == 'Update-Mode':
-            Update_Mode = 1
-            Diagnosis_Mode = 0
-            Capture_Mode = 0
-        elif self.my_choices_setting == 'Diagnosis-Mode':
-            Update_Mode = 0
-            Diagnosis_Mode = 1
-            Capture_Mode = 0
-        else:
-            Update_Mode = 0
-            Diagnosis_Mode = 0
-            Capture_Mode = 1
-
-        '''When I2C start, Do initial Setting.'''
         if frame.type == 'start':
-            #print(Fore.LIGHTBLUE_EX + f'Start+{frame.start_time}')
-            if self.repeat_start_mark == False:
-                self.repeat_start_mark = True
-                self.start_time = frame.start_time
-            self.space_time = frame.start_time
-        if Diagnosis_Mode == 1 :
-            if frame.type == "start" or (frame.type == "address" and self.temp_frame.type == "error"):
-                frame_to_flush = None
-                if frame.type == "start" and self.temp_frame.type != "error":
-                    # the previous frame hasn't been flushed yet. Likely a repeated start event.
-                    frame_to_flush = self.temp_frame
-                self.temp_frame = AnalyzerFrame("hi2c", frame.start_time, frame.end_time, {
-                        "address": "",
-                        "data": "",
-                        "count": 0
-                    }
-                )
+            if self.transaction is None:
+                # 一般 START：開始一筆新交易
+                self.transaction = _Transaction(frame.start_time)
+            elif self.transaction.repeated_start_time is None:
+                # 交易尚未 STOP 又收到 START = repeated START (WriteRead 的寫讀切換點)
+                # 只記錄第一個 repeated START
+                self.transaction.repeated_start_time = frame.start_time
 
-        if frame.type == 'address':
-            if Diagnosis_Mode == 1 :
-                self.temp_frame.end_time = frame.end_time
-                address_byte = frame.data["address"][0]
-                self.temp_frame.data["address"] = hex(address_byte)
+        elif frame.type == 'address':
+            if self.transaction is None:
+                # capture 從交易中間開始、漏掉 START 的情況，以 address 時間當作交易開始
+                self.transaction = _Transaction(frame.start_time)
+            self.transaction.add_address(frame)
 
-            print(frame.data['ack'])
-            addr = frame.data['address'][0]
-            self.WRcheck = frame.data['read']
-            if self.WRcheck == False:
-                print(f"addr {hex(addr)} W {hex(self.WRcheck)}")
-                self.file.write(f'\nAddr {addr:#04X}')
-                self.file.write(f' W')
-            else:
-                self.file.write(f' R')
-        
-        if frame.type == 'data':
-            if Diagnosis_Mode == 1 :
-                self.temp_frame.end_time = frame.end_time
-                data_byte = frame.data["data"][0]
-                self.temp_frame.data["count"] += 1
-                if len(self.temp_frame.data["data"]) > 0:
-                    self.temp_frame.data["data"] += ", "
-                self.temp_frame.data["data"] += hex(data_byte)
+        elif frame.type == 'data':
+            if self.transaction is not None:
+                self.transaction.add_data(frame)
 
-            end_time = frame.start_time
-            period = self.measure(frame.start_time, frame.end_time)
-            period1 = self.measure(self.space_time, frame.start_time)
-            self.space_time = frame.start_time
-            print(period)
-            data = frame.data['data'][0]
-            self.file.write(f' {data:#04X}')
-            if self.i2c_cmdid == None:
-                self.i2c_cmdid = data
-            print(Fore.CYAN + f"Data: {hex(data)}")
-            if Capture_Mode == 1 :
-                if self.WRcheck == True:
-                    return AnalyzerFrame('StrechCapture', frame.start_time, frame.end_time,{
-                                        'input_type': str(float(period)*1000) + 'ms'
-                    })
-                else:
-                    return AnalyzerFrame('StrechCapture', self.start_time, frame.start_time,{
-                                        'input_type': str(float(period1)*1000) + 'ms'
-                    })
-        
-        if frame.type == 'stop':
-            #print(Fore.LIGHTGREEN_EX + f'End+{frame.end_time}')
-            end_time = frame.start_time
-            period = self.measure(self.start_time, end_time)
-            self.repeat_start_mark = False
-            #print(dir(period))
-            if self.i2c_cmdid != None:
-                self.file.write(f'\nCMD {self.i2c_cmdid:#04X} Time {float(period)*1000000} us')
-                self.i2c_cmdid = None
-            else:
-                self.file.write(f'\nCMD NONE Time {float(period)*1000000} us')
-                self.i2c_cmdid = None
-            if Capture_Mode == 1 :
-                return AnalyzerFrame('DataCapture', self.space_time, frame.end_time, {
-                                    'input_type': str(float(period)*1000) + 'ms'
-                })
-            if Diagnosis_Mode == 1 :
-                self.temp_frame.end_time = frame.end_time
-                new_frame = self.temp_frame
-                self.temp_frame = None
-                return new_frame
+        elif frame.type == 'stop':
+            # STOP：結算並回傳這筆交易的 frame
+            return self._finish_transaction(frame)
 
-        self.file.close()
+        return None
