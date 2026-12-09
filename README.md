@@ -40,3 +40,15 @@ Ver.00.06
    - Set "SCL frequency kHz" to the bus's real SCL clock (0 = 400 kHz). Stretch is the SCL low
      time beyond nominal at: inside a byte before ACK, between bytes after ACK, and before
      STOP / repeated START. Only excess > 0.5 * SCL period is counted.
+5. export_excel.py: convert the HLA CSV output into an Excel report (run after the HLA finishes,
+   with the PC's Python + openpyxl, not Logic2's Python):
+       pip install openpyxl
+       python export_excel.py                          # D:\total_periods.txt -> D:\total_periods.xlsx
+       python export_excel.py <input.txt> -o <output.xlsx>
+   Sheets:
+   - Summary   : totals per type, overall stretch sum
+   - By Type   : count + min / avg / max / P99 of duration, gap, period, turnaround, stretch
+   - By Cmd ID : same, grouped by type + Cmd ID
+   - Anomaly   : rare Cmd IDs (<= 2 times), duration / stretch outliers (> 3 sigma and > 5 %
+                 from the Cmd average), address NACK
+   - Raw       : every transaction, with filter and frozen header
