@@ -46,9 +46,16 @@ Ver.01.00
        python export_excel.py                          # D:\total_periods.txt -> D:\total_periods.xlsx
        python export_excel.py <input.txt> -o <output.xlsx>
    Sheets:
-   - Summary   : totals per type, overall stretch sum
+   - Summary   : one row per Type + CmdID:
+                 Type,CmdID,次數,Duration(P95),Duration(Max),Duration(Min),
+                 StretchSingle(P95),StretchSingle(Max),StretchSingle(Min),標準差,
+                 StretchTotal(P95),StretchTotal(Max),StretchTotal(Min)
+                 (StretchSingle = longest single stretch per transaction,
+                  StretchTotal = summed stretch per transaction,
+                  標準差 = sample std-dev of StretchSingle)
    - By Type   : count + min / avg / max / P99 of duration, gap, period, turnaround, stretch
    - By Cmd ID : same, grouped by type + Cmd ID
    - Anomaly   : rare Cmd IDs (<= 2 times), duration / stretch outliers (> 3 sigma and > 5 %
                  from the Cmd average), address NACK
    - Raw       : every transaction, with filter and frozen header
+   - Info      : source file, transaction count, capture length, anomaly count

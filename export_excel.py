@@ -14,11 +14,13 @@ I2C Smart Capture - CSV 轉 Excel 彙整工具
     python export_excel.py <輸入檔> [-o <輸出.xlsx>]
 
 產生的工作表：
-    Summary    : 來源檔、交易總數、各類型筆數、整體 stretch 統計
+    Summary    : 依 Type + CmdID 分類：次數、Duration / StretchSingle / StretchTotal 的
+                 P95 / Max / Min，以及 StretchSingle 標準差
     By Type    : 依交易類型 (I2C_Write / I2C_Read / I2C_WriteRead) 彙整
     By Cmd ID  : 依 類型 + Cmd ID 彙整
     Anomaly    : 罕見 Cmd ID 的交易、以及 duration / stretch 明顯偏離同一個 Cmd 平均值的交易
     Raw        : 全部交易明細 (可篩選，標題列固定)
+    Info       : 來源檔、交易總數、Capture 長度、需注意交易數
 
 注意：Logic2 HLA 執行中仍會持續寫入輸出檔，請等 HLA 分析完成後再執行本工具。
 '''
@@ -306,7 +308,57 @@ def write_anomaly_sheet(ws, columns, anomalies):
     _autosize(ws)
 
 
-def write_summary_sheet(ws, source, rows, by_type, anomalies):
+# Summary 工作表的欄位 (依使用者指定的格式與順序，單位皆為 us)
+#   StretchSingle = 每筆交易中「單次最長」的 clock stretch (CSV 的 StretchMax(us))
+#   StretchTotal  = 每筆交易 clock stretch 的「累計」時間   (CSV 的 StretchTotal(us))
+#   標準差        = 同一組 Type + CmdID 內 StretchSingle 的樣本標準差 (同 Excel STDEV.S)
+SUMMARY_HEADERS = ['Type', 'CmdID', '次數',
+                   'Duration(P95)', 'Duration(Max)', 'Duration(Min)',
+                   'StretchSingle(P95)', 'StretchSingle(Max)', 'StretchSingle(Min)', '標準差',
+                   'StretchTotal(P95)', 'StretchTotal(Max)', 'StretchTotal(Min)']
+
+
+def _sample_std(values):
+    '''樣本標準差 (n - 1)，與 Excel 的 STDEV.S 相同；只有 1 筆時為 0。'''
+    if len(values) < 2:
+        return 0.0
+    m = _mean(values)
+    return math.sqrt(sum((v - m) ** 2 for v in values) / (len(values) - 1))
+
+
+def write_summary_sheet(ws, rows):
+    '''
+    Summary：依 Type + CmdID 分類，每組一列，欄位見 SUMMARY_HEADERS。
+    P95 以線性內插計算 (同 Excel 的 PERCENTILE.INC)。
+    '''
+    groups = defaultdict(list)
+    for r in rows:
+        groups[(r['Type'], r['CmdID'])].append(r)
+
+    _write_header(ws, 1, SUMMARY_HEADERS)
+    row_idx = 2
+    for (kind, cmd) in sorted(groups):
+        items = groups[(kind, cmd)]
+        duration = sorted(r['Duration(us)'] for r in items)
+        single = sorted(r['StretchMax(us)'] for r in items)
+        total = sorted(r['StretchTotal(us)'] for r in items)
+        values = [kind, cmd, len(items),
+                  _percentile(duration, 0.95), duration[-1], duration[0],
+                  _percentile(single, 0.95), single[-1], single[0], _sample_std(single),
+                  _percentile(total, 0.95), total[-1], total[0]]
+        for c, v in enumerate(values, start=1):
+            cell = ws.cell(row=row_idx, column=c, value=round(v, 3) if isinstance(v, float) else v)
+            if c > 3:
+                cell.number_format = '#,##0.000'
+        row_idx += 1
+
+    ws.freeze_panes = 'D2'
+    ws.auto_filter.ref = f'A1:{get_column_letter(len(SUMMARY_HEADERS))}{row_idx - 1}'
+    _autosize(ws, min_width=10)
+
+
+def write_info_sheet(ws, source, rows, anomalies):
+    '''Info：來源檔與整體數量 (原本放在 Summary 上方的資訊)。'''
     ws.cell(row=1, column=1, value='I2C Smart Capture Report').font = TITLE_FONT
     info = [
         ('來源檔案', os.path.abspath(source)),
@@ -317,32 +369,6 @@ def write_summary_sheet(ws, source, rows, by_type, anomalies):
     for i, (k, v) in enumerate(info, start=3):
         ws.cell(row=i, column=1, value=k).font = Font(bold=True)
         ws.cell(row=i, column=2, value=v)
-
-    start = len(info) + 5
-    headers = ['Type', 'Count', 'Duration Avg (us)', 'Duration Max (us)',
-               'Stretch Sum (us)', 'Stretch Avg / Tx (us)', 'Stretch Max Total / Tx (us)',
-               'Stretch Max Single (us)']
-    _write_header(ws, start, headers)
-    total_stretch = 0.0
-    for i, (kind, s) in enumerate(by_type.items(), start=start + 1):
-        total_stretch += s['stretch_sum']
-        values = [kind, s['count'],
-                  s['Duration(us)']['avg'], s['Duration(us)']['max'],
-                  s['stretch_sum'], s['stretch_sum'] / s['count'],
-                  s['StretchTotal(us)']['max'], s['StretchMax(us)']['max']]
-        for c, v in enumerate(values, start=1):
-            cell = ws.cell(row=i, column=c, value=round(v, 3) if isinstance(v, float) else v)
-            if c > 2:
-                cell.number_format = '#,##0.000'
-    total_row = start + len(by_type) + 1
-    ws.cell(row=total_row, column=1, value='Total').font = Font(bold=True)
-    ws.cell(row=total_row, column=2, value=len(rows)).font = Font(bold=True)
-    cell = ws.cell(row=total_row, column=5, value=round(total_stretch, 3))
-    cell.font = Font(bold=True)
-    cell.number_format = '#,##0.000'
-    for c in range(1, len(headers) + 1):
-        ws.cell(row=total_row, column=c).fill = GROUP_FILL
-    ws.row_dimensions[start].height = 32
     _autosize(ws)
 
 
@@ -356,12 +382,13 @@ def export(input_path, output_path):
     anomalies = find_anomalies(rows)
 
     wb = Workbook()
-    write_summary_sheet(wb.active, input_path, rows, by_type, anomalies)
+    write_summary_sheet(wb.active, rows)
     wb.active.title = 'Summary'
     write_stats_sheet(wb.create_sheet('By Type'), '依交易類型彙整', ['Type'], by_type)
     write_stats_sheet(wb.create_sheet('By Cmd ID'), '依交易類型 + Cmd ID 彙整', ['Type', 'Cmd ID'], by_cmd)
     write_anomaly_sheet(wb.create_sheet('Anomaly'), columns, anomalies)
     write_raw_sheet(wb.create_sheet('Raw'), columns, rows)
+    write_info_sheet(wb.create_sheet('Info'), input_path, rows, anomalies)
 
     try:
         wb.save(output_path)
