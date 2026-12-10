@@ -59,8 +59,12 @@
 #      stretch_total_us : 這筆交易所有 clock stretch 的累計時間
 #      stretch_max_us   : 這筆交易中單次最長的 clock stretch
 #      stretch_count    : 這筆交易 clock stretch 的次數
-#    注意：這是「估算值」，SCL 頻率設定要接近實際值；duty 不是 50% 時每段約有
-#          ±(實際 low - 0.5T) 的誤差。
+#    SCL 頻率設定為 0 (預設) 時每筆交易自動偵測：T ≈ START 到第一個 bit 的間隔 (約 1T，
+#    slave 無法拉長)；master 依命令切換速度 (例如 400kHz / 100kHz 混用) 也能各自正確推算。
+#    每筆交易實際使用的 SCL 頻率會寫在輸出檔的 SCL(kHz) 欄位。
+#    注意：這是「估算值」，若手動指定 SCL 頻率，必須接近實際值 (例如實際 390kHz 卻設成
+#          100kHz，T 被高估 4 倍，frame 內的 stretch 會全部漏算)；duty 不是 50% 時
+#          每段約有 ±(實際 low - 0.5T) 的誤差。
 # =====================================================================================
 import os
 from saleae.analyzers import (HighLevelAnalyzer, AnalyzerFrame, StringSetting, ChoicesSetting,
@@ -70,7 +74,7 @@ from saleae.analyzers import (HighLevelAnalyzer, AnalyzerFrame, StringSetting, C
 VERSION = '01.00'
 # 使用者未指定輸出檔路徑時使用的預設檔案
 DEFAULT_OUTPUT_FILE = r'D:\total_periods.txt'
-# 使用者未設定 SCL 頻率 (或設為 0) 時使用的預設值 (kHz)
+# 自動偵測 SCL 時，還沒看到任何 byte frame 前暫用的值 (kHz)
 DEFAULT_SCL_KHZ = 400
 
 # ---- HLA 模式 (對應設定下拉選單的字串，不可隨意更改，否則已存的設定會失效) ----
@@ -128,20 +132,36 @@ class _Transaction:
         self.repeated_start_time = None     # 第一個 repeated START 的時間點 (沒有則為 None)
         # ---- clock stretch 統計 ----
         self.last_byte_end = None           # 上一個 address / data frame 的結束時間 (= ACK 後 SCL 下降)
+        # 量到的時間區段 [(實際長度 秒, 正常長度是幾個 T)]，等 STOP 時再用當下的 SCL 週期一次結算。
+        # (自動偵測 SCL 時，週期估算值會隨著看到更多 frame 而更準，延後結算可避免交易前段用到不準的值)
+        self.segments = []
+        # ---- 自動偵測 SCL 用 (master 可能依命令切換 I2C 速度，所以每筆交易各自判斷) ----
+        self.min_frame = None               # 這筆交易最短的 address / data frame 長度 (秒)
+        self.start_gap = None               # START -> 第一個 address frame 開始 (秒)，約 0.5T ~ 1T
         self.stretch_total = 0.0            # 累計 clock stretch 時間 (秒)
         self.stretch_max = 0.0              # 單次最長 clock stretch (秒)
         self.stretch_count = 0              # clock stretch 次數
 
-    def add_stretch(self, excess, threshold):
+    def add_segment(self, measured, nominal_periods):
+        '''記錄一段時間 (秒) 與它在沒有 clock stretch 時應有的長度 (幾個 SCL 週期)。'''
+        self.segments.append((measured, nominal_periods))
+
+    def compute_stretch(self, scl_period):
         '''
-        記錄一段「比正常多出來的 SCL low 時間」(秒)。
-        超過 threshold 才算一次 clock stretch，避免把 duty 誤差當成 stretch。
+        用 SCL 週期 T 結算 clock stretch：每段「實際長度 - 正常長度」即為多出來的 SCL low 時間，
+        超過 0.5T 才算一次 clock stretch，避免把 duty 誤差當成 stretch。
         '''
-        if excess > threshold:
-            self.stretch_total += excess
-            self.stretch_count += 1
-            if excess > self.stretch_max:
-                self.stretch_max = excess
+        threshold = 0.5 * scl_period
+        self.stretch_total = 0.0
+        self.stretch_max = 0.0
+        self.stretch_count = 0
+        for measured, nominal_periods in self.segments:
+            excess = measured - nominal_periods * scl_period
+            if excess > threshold:
+                self.stretch_total += excess
+                self.stretch_count += 1
+                if excess > self.stretch_max:
+                    self.stretch_max = excess
 
     def add_address(self, frame):
         '''收到 address frame：記錄位址 / ACK 狀態，並開始一個新的階段。'''
@@ -206,9 +226,9 @@ class Hla(HighLevelAnalyzer):
     my_string_setting = StringSetting(label=f'Output file (empty = {DEFAULT_OUTPUT_FILE})')
     my_choices_setting = ChoicesSetting(choices=(MODE_CAPTURE, MODE_DIAGNOSIS, MODE_UPDATE),
                                         label='Mode')
-    # 正常的 SCL 頻率 (kHz)，用來推算 clock stretch；未設定或 0 時使用 DEFAULT_SCL_KHZ
+    # 正常的 SCL 頻率 (kHz)，用來推算 clock stretch；未設定或 0 時由波形自動偵測
     my_number_setting = NumberSetting(min_value=0, max_value=5000,
-                                      label=f'SCL frequency kHz (0 = {DEFAULT_SCL_KHZ})')
+                                      label='SCL frequency kHz (0 = auto detect)')
 
     # ---- 輸出 frame 的類型與顯示格式 ----
     # 在 class 層級還拿不到使用者設定值，無法依模式切換，所以把所有模式會用到的類型都列出來。
@@ -234,13 +254,15 @@ class Hla(HighLevelAnalyzer):
         self.first_start_time = None     # 第一筆交易的 START，輸出檔 RelStart(s) 以此為 0
 
         # ---- clock stretch 推算用的正常 SCL 週期 ----
+        # 設定 0 (預設) = 每筆交易自動偵測 (見 _period_for)；> 0 = 所有交易都用固定值。
         try:
-            scl_khz = float(self.my_number_setting or 0) or DEFAULT_SCL_KHZ
+            setting_khz = float(self.my_number_setting or 0)
         except (TypeError, ValueError):
-            scl_khz = DEFAULT_SCL_KHZ    # 設定值無法解析時使用預設值
-        self.scl_khz = scl_khz
-        self.scl_period = 1.0 / (scl_khz * 1000.0)   # T (秒)
-        self.stretch_threshold = 0.5 * self.scl_period  # 多出 0.5T 以上才算 stretch
+            setting_khz = 0.0            # 設定值無法解析時改用自動偵測
+        self.scl_auto = setting_khz <= 0
+        self.fixed_period = 1.0 / ((setting_khz if setting_khz > 0 else DEFAULT_SCL_KHZ) * 1000.0)
+        self.speed_levels = []           # 自動偵測到的速度等級 [[start_gap 平均 (秒), 筆數], ...]
+        self.scl_warned = False          # 固定 SCL 設定與波形不符的警告只印一次
 
         # ---- 開啟輸出檔 ----
         # 只在初始化時開一次 (覆寫舊內容)，之後每筆交易寫入後 flush，
@@ -260,7 +282,7 @@ class Hla(HighLevelAnalyzer):
             # CSV 欄位名稱
             self.file.write('No,Type,Addr,CmdID,RelStart(s),Duration(us),Gap(us),Period(us),'
                             'Turnaround(us),StretchTotal(us),StretchMax(us),StretchCount,'
-                            'WriteData,ReadData,AddrNACK\n')
+                            'WriteData,ReadData,AddrNACK,SCL(kHz)\n')
             self.file.flush()
         except OSError as e:
             # 無法寫檔 (路徑不存在、權限不足、檔案被 Excel 鎖住...) 時不要讓 HLA 當掉，
@@ -269,7 +291,8 @@ class Hla(HighLevelAnalyzer):
             self.file = None
 
         # 印到 Logic2 的 HLA Terminal，方便確認目前設定
-        print('Settings:', self.mode, self.file_path, f'SCL={self.scl_khz:g}kHz')
+        scl_text = 'auto' if self.scl_auto else f'{setting_khz:g}kHz'
+        print('Settings:', self.mode, self.file_path, f'SCL={scl_text}')
         print('Author   : Chengyu Chen ')
         print(f'Version  : Ver.{VERSION} ')
 
@@ -281,6 +304,52 @@ class Hla(HighLevelAnalyzer):
             f.close()
 
     # ------------------------------------------------------------------ helpers
+    def _period_for(self, t):
+        '''
+        決定這筆交易推算 clock stretch 用的 SCL 週期 T (秒)。
+
+        自動偵測的依據是「START -> 第一個 address frame 開始」的間隔 (start_gap)：
+          START 後 master 先把 SCL 拉低 (hold 約 0.5T)，再經過 SCL low (約 0.5T) 才送出第一個 bit，
+          合計約 1T，而且這段 slave 不會拉長，比 frame 長度 (常含 stretch) 可靠。
+          實測：770kHz -> 1.2~1.32us、390kHz -> 2.56us、95kHz -> 10.5us。
+        master 可能依命令切換速度 (例如大部分命令 400kHz、某個命令 100kHz)，所以每筆交易各自判斷，
+        並把相近 (±15%) 的 start_gap 歸成同一個「速度等級」取平均，降低單筆的量測誤差。
+        start_gap 不合理時 (沒有 START、glitch 造成的超長間隔)，改用這筆交易最短的 frame 推回 T。
+        '''
+        gap = t.start_gap
+        valid = (gap is not None and gap > 0 and
+                 (t.min_frame is None or gap * 8.5 <= t.min_frame * 1.5))
+        if valid:
+            level = self._speed_level(gap)
+            if not self.scl_auto:
+                # 固定設定：只用來檢查設定值與波形是否相符
+                if not self.scl_warned and abs(level - self.fixed_period) > 0.25 * self.fixed_period:
+                    self.scl_warned = True
+                    print(f'Warning: SCL setting {1e-3 / self.fixed_period:g}kHz, but transaction No.{self.count + 1} '
+                          f'looks like {1e-3 / level:.0f}kHz; clock stretch values may be wrong. '
+                          f'Set SCL frequency to 0 (auto detect).')
+                return self.fixed_period
+            return level
+        if not self.scl_auto:
+            return self.fixed_period
+        if t.min_frame is not None:
+            # 一個 frame 至少約 8.2T：取「不超過這個上限」的最慢已知速度等級
+            limit = t.min_frame / 8.2
+            known = [m for m, _ in self.speed_levels if m <= limit]
+            return max(known) if known else t.min_frame / 8.5
+        return self.fixed_period
+
+    def _speed_level(self, gap):
+        '''把 start_gap 歸入 (或新增) 一個速度等級，回傳該等級目前的平均值 (秒)。'''
+        for level in self.speed_levels:
+            mean, n = level
+            if abs(gap - mean) <= 0.15 * mean:
+                level[0] = (mean * n + gap) / (n + 1)
+                level[1] = n + 1
+                return level[0]
+        self.speed_levels.append([gap, 1])
+        return gap
+
     def _finish_transaction(self, stop_frame):
         '''
         收到 STOP 時呼叫：結算這筆交易的時間資訊、寫入輸出檔，
@@ -308,8 +377,10 @@ class Hla(HighLevelAnalyzer):
 
         # clock stretch：最後一個 byte 之後到 STOP 之前 (③)，正常約 1.5T (low + setup)
         if t.last_byte_end is not None:
-            t.add_stretch(_seconds(stop_frame.start_time - t.last_byte_end) - 1.5 * self.scl_period,
-                          self.stretch_threshold)
+            t.add_segment(_seconds(stop_frame.start_time - t.last_byte_end), 1.5)
+        scl_period = self._period_for(t)
+        t.compute_stretch(scl_period)
+        scl_khz = round(1e-3 / scl_period, 1)
         stretch_total = round(t.stretch_total * 1e6, 3)
         stretch_max = round(t.stretch_max * 1e6, 3)
 
@@ -333,7 +404,7 @@ class Hla(HighLevelAnalyzer):
             rel_start = _seconds(t.start_time - self.first_start_time)
             self.file.write(f'{self.count},{t.kind},{addr},{cmd_id},{rel_start:.9f},{duration},{gap},{period},'
                             f'{turnaround},{stretch_total},{stretch_max},{t.stretch_count},'
-                            f'{write_data},{read_data},{t.addr_nack}\n')
+                            f'{write_data},{read_data},{t.addr_nack},{scl_khz}\n')
             self.file.flush()
 
         # ---- 依模式產生波形上的 frame ----
@@ -388,8 +459,7 @@ class Hla(HighLevelAnalyzer):
                     t.repeated_start_time = frame.start_time
                 # clock stretch：最後一個 byte 之後到 repeated START 之前 (③)，正常約 1.5T (low + setup)
                 if t.last_byte_end is not None:
-                    t.add_stretch(_seconds(frame.start_time - t.last_byte_end) - 1.5 * self.scl_period,
-                                  self.stretch_threshold)
+                    t.add_segment(_seconds(frame.start_time - t.last_byte_end), 1.5)
                     t.last_byte_end = None   # Sr 後的 address 不再跟前一個 byte 比較間隔
 
         elif frame.type in ('address', 'data'):
@@ -402,11 +472,14 @@ class Hla(HighLevelAnalyzer):
 
             # clock stretch ②：上一個 byte 的 ACK 之後到這個 byte 開始，正常約 0.5T
             if t.last_byte_end is not None:
-                t.add_stretch(_seconds(frame.start_time - t.last_byte_end) - 0.5 * self.scl_period,
-                              self.stretch_threshold)
+                t.add_segment(_seconds(frame.start_time - t.last_byte_end), 0.5)
             # clock stretch ①：這個 byte frame 內 (第 8 bit 之後、ACK 之前)，正常 frame 長度約 8.5T
-            t.add_stretch(_seconds(frame.end_time - frame.start_time) - 8.5 * self.scl_period,
-                          self.stretch_threshold)
+            frame_len = _seconds(frame.end_time - frame.start_time)
+            t.add_segment(frame_len, 8.5)
+            if t.min_frame is None or frame_len < t.min_frame:
+                t.min_frame = frame_len
+            if frame.type == 'address' and t.start_gap is None and not t.phases:
+                t.start_gap = _seconds(frame.start_time - t.start_time)
             t.last_byte_end = frame.end_time
 
             if frame.type == 'address':

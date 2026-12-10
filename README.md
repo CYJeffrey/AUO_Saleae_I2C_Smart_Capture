@@ -33,11 +33,16 @@ Ver.01.00
    Filter the Logic2 data table by type (e.g. "I2C_WriteRead") to look at one kind only.
 2. Output file is set by the string setting (empty = D:\total_periods.txt) and is written as CSV:
    No,Type,Addr,CmdID,RelStart(s),Duration(us),Gap(us),Period(us),Turnaround(us),
-   StretchTotal(us),StretchMax(us),StretchCount,WriteData,ReadData,AddrNACK
+   StretchTotal(us),StretchMax(us),StretchCount,WriteData,ReadData,AddrNACK,SCL(kHz)
 3. File is opened once and flushed per transaction (no more re-open on every frame).
 4. Clock stretch per transaction (estimated from I2C frame timing):
    - stretch_total_us / stretch_max_us / stretch_count
-   - Set "SCL frequency kHz" to the bus's real SCL clock (0 = 400 kHz). Stretch is the SCL low
+   - "SCL frequency kHz" = 0 (default): SCL is auto-detected per transaction from the
+     START -> first bit interval (about 1T, cannot be stretched by the slave). Buses where the
+     master switches speed per command (e.g. 400 kHz and 100 kHz mixed) are handled.
+     The SCL used for each transaction is written to the SCL(kHz) column.
+     A value > 0 forces a fixed SCL; a warning is printed if the waveform disagrees.
+     Stretch is the SCL low
      time beyond nominal at: inside a byte before ACK, between bytes after ACK, and before
      STOP / repeated START. Only excess > 0.5 * SCL period is counted.
 5. export_excel.py: convert the HLA CSV output into an Excel report (run after the HLA finishes,
