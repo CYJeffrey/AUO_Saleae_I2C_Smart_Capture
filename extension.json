@@ -2,12 +2,23 @@
   "name": "IIC Latency Capture",
   "apiVersion": "1.0.0",
   "author": "Chengyu Chen",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "I2C transaction timing (Write / Read / WriteRead), Cmd ID and clock stretch capture",
   "extensions": {
-    "I2C Smart Capture": {
+    "IIC Latency Capture": {
       "type": "HighLevelAnalyzer",
       "entryPoint": "HighLevelAnalyzer.Hla"
+    },
+    "CPU Load Capture": {
+      "type": "DigitalMeasurement",
+      "entryPoint": "HighLevelAnalyzer.CpuLoadMeasurer",
+      "metrics": {
+        "cpu_load_avg": { "name": "Avg CPU Load", "notation": "CPU<sub>total.avg</sub>", "units": "%" },
+        "cpu_load_max": { "name": "Max CPU Load", "notation": "CPU<sub>single.max</sub>", "units": "%" },
+        "cpu_load_min": { "name": "Min CPU Load", "notation": "CPU<sub>single.min</sub>", "units": "%" },
+        "ts_max": { "name": "Max Load Time Position", "notation": "CPU<sub>max</sub>@T", "units": "s" },
+        "ts_min": { "name": "Min Load Time Position", "notation": "CPU<sub>min</sub>@T", "units": "s" }
+      }
     }
   }
 }
