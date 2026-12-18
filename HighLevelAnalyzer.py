@@ -498,128 +498,135 @@ class Hla(HighLevelAnalyzer):
 #  CPU Load Capture (fork from CPU load analyzer)
 # =====================================================================================
 #  用途：
-#    獲取 CPU 加載時間、最大加載、最小加載、平均加載、加載時間範圍
+#    量測一個數位訊號的 CPU 負載 (訊號 high = CPU 忙碌)：
+#      - 平均負載：範圍內所有完整週期的 high 時間 / 總時間
+#      - 1ms / 10ms / 100ms 視窗負載的最大值、最小值與發生時間
+#
+#  視窗負載的計算方式：
+#    以上升緣為週期邊界 (一個週期 = high + 接著的 low)。每到一個上升緣，就把
+#    「結束於最近 W 秒內的完整週期」加總，負載 = Σhigh / Σ(high + low)，
+#    即「到這個上升緣為止、長度約 W 的滑動視窗」的負載。
+#    量測範圍需大於 W，該視窗的值才會出現。
+#    發生時間 = 該視窗結束的上升緣，相對於範圍內第一個上升緣 (秒)。
+#
+#  若訊號是 low = 忙碌：
+#    負載 = 100% - 這裡的值，且最大 / 最小要對調：
+#      忙碌最大值 = 100 - Min (時間取 Min 的時間)；忙碌最小值 = 100 - Max (時間取 Max 的時間)
 # =====================================================================================
+from collections import deque
+
 from saleae.range_measurements import DigitalMeasurer
 
 AVG_CPU_LOAD = 'cpu_load_avg'
-MAX_CPU_LOAD = 'cpu_load_max'
-MIN_CPU_LOAD = 'cpu_load_min'
-MAX_TIMESTAMP = 'ts_max'
-MIN_TIMESTAMP = 'ts_min'
-CPU_LOAD_PERIOD = 1e-9
+# 滑動視窗長度 (秒) 與 metric 名稱後綴；新增 / 修改時 extension.json 的 metrics 也要一起改
+CPU_LOAD_WINDOWS = ((1e-3, '1ms'), (10e-3, '10ms'), (100e-3, '100ms'))
+
+
+def _window_keys(suffix):
+    '''回傳某個視窗的 4 個 metric key：(最大負載, 最小負載, 最大時間, 最小時間)。'''
+    return (f'cpu_load_max_{suffix}', f'cpu_load_min_{suffix}',
+            f'ts_max_{suffix}', f'ts_min_{suffix}')
+
+
+class _LoadWindow:
+    '''一個長度 W 的滑動視窗：用 deque + 累計值，每個週期 O(1) 更新。'''
+
+    def __init__(self, length):
+        self.length = length
+        self.periods = deque()      # [(週期結束時間, high 秒, low 秒)]
+        self.sum_high = 0.0
+        self.sum_low = 0.0
+        self.max_load = None
+        self.min_load = None
+        self.max_ts = None          # 最大負載的視窗結束時間 (相對第一個上升緣，秒)
+        self.min_ts = None
+
+    def add(self, end, high, low, elapsed):
+        '''
+        加入一個結束於 end 的完整週期。
+        elapsed = end 距離第一個上升緣的時間；不足 W 時視窗還沒填滿，只累計不評估。
+        '''
+        self.periods.append((end, high, low))
+        self.sum_high += high
+        self.sum_low += low
+        # 移除結束時間已落在視窗外 (<= end - W) 的週期
+        while self.periods and float(end - self.periods[0][0]) >= self.length:
+            _, h, l = self.periods.popleft()
+            self.sum_high -= h
+            self.sum_low -= l
+        if elapsed < self.length:
+            return
+        total = self.sum_high + self.sum_low
+        if total <= 0:
+            return
+        load = 100.0 * self.sum_high / total
+        if self.max_load is None or load > self.max_load:
+            self.max_load = load
+            self.max_ts = elapsed
+        if self.min_load is None or load < self.min_load:
+            self.min_load = load
+            self.min_ts = elapsed
+
 
 class CpuLoadMeasurer(DigitalMeasurer):
-    supported_measurements = [AVG_CPU_LOAD, MAX_CPU_LOAD, MIN_CPU_LOAD, MAX_TIMESTAMP, MIN_TIMESTAMP]
-    # Initialize your measurement extension here
-    # Each measurement object will only be used once, so feel free to do all per-measurement initialization here
+    supported_measurements = [AVG_CPU_LOAD] + [k for _, suffix in CPU_LOAD_WINDOWS
+                                               for k in _window_keys(suffix)]
+
+    # 每個 measurement 物件只會用一次，所有初始化都在這裡做
     def __init__(self, requested_measurements):
         super().__init__(requested_measurements)
-        self.last_transition_time = None
-        self.first_transition_time = None
-        self.first_transition_type = None
-        self.total_high_pulse_length = None
-        self.total_low_pulse_length = None
-        self.high_pulse_length = None
-        self.low_pulse_length = None
+        self.first_rise = None          # 範圍內第一個上升緣
+        self.last_transition = None     # 上一個 edge 的時間
+        self.high_len = None            # 目前週期的 high 長度 (秒)
+        self.total_high = 0.0           # 所有完整週期的 high 累計 (秒)
+        self.total_low = 0.0            # 所有完整週期的 low 累計 (秒)
+        self.windows = [(suffix, _LoadWindow(length)) for length, suffix in CPU_LOAD_WINDOWS]
 
-        self.local_cpu_load_max = 0.0
-        self.local_cpu_load_min = 100.0
-        self.local_cpu_load_sum = 0.0
-        self.local_cpu_load_num = 0.0
-        self.max_ts = None
-        self.min_ts = None
-        self.td = 0.0
-
-        self.partial_pulses = []
-
-    # This method will be called one or more times per measurement with batches of data
-    # data has the following interface
-    #   * Iterate over to get transitions in the form of pairs of `Time`, Bitstate (`True` for high, `False` for low)
-    # `Time` currently only allows taking a difference with another `Time`, to produce a `float` number of seconds
+    # 會被呼叫一次或多次，data 可迭代出 (Time, bitstate)；bitstate True = 上升緣 (變 high)
+    # Time 只能和另一個 Time 相減，得到秒數
     def process_data(self, data):
         for t, bitstate in data:
-            # Find the first transition type and time
-            if self.first_transition_time == None:
+            if self.first_rise is None:
+                # 從第一個上升緣開始算，之前的部分週期捨棄
                 if bitstate:
-                    self.first_transition_time = t
-                    self.last_transition_time = t
-                    self.first_transition_type = bitstate
+                    self.first_rise = t
+                    self.last_transition = t
                 continue
 
-            # Measure the length of the last pulse and save the current transition time for the next cycle
-            if bitstate:
-                self.low_pulse_length = t - self.last_transition_time
-            else:
-                self.high_pulse_length = t - self.last_transition_time
-            self.last_transition_time = t
+            length = float(t - self.last_transition)
+            self.last_transition = t
+            if not bitstate:
+                # 下降緣：剛結束的是 high
+                self.high_len = length
+                continue
 
-            # Measure sum of high and low pulses
-            if bitstate == self.first_transition_type:
-                # Check if our variable tallies are still valid, since we may be working on the next batch of data with variables reset
-                self.partial_pulses.append([t, self.high_pulse_length, self.low_pulse_length])
-                if ((self.total_high_pulse_length == None) and (self.total_low_pulse_length == None)):
-                    self.total_high_pulse_length = self.high_pulse_length
-                    self.total_low_pulse_length = self.low_pulse_length
-                else:
-                    # Now that entire period is complete, tally up the second pulse length
-                    self.total_high_pulse_length += self.high_pulse_length
+            # 上升緣：剛結束的是 low，一個完整週期 (high + low) 結束
+            if self.high_len is None:
+                continue
+            high, low = self.high_len, length
+            self.high_len = None
+            self.total_high += high
+            self.total_low += low
+            elapsed = float(t - self.first_rise)
+            for _, window in self.windows:
+                window.add(t, high, low, elapsed)
 
-                    # Now that entire period is complete, tally up the first pulse length
-                    self.total_low_pulse_length += self.low_pulse_length
-
-
-
-                if float(t - self.first_transition_time) > CPU_LOAD_PERIOD:
-                # Indexing starts from 1 because of trim the first sample after dt < CPU_LOAD_PERIOD
-                    trim_idx = 0
-                    partial_sum_high = 0.0
-                    partial_sum_low = 0.0
-
-                    for pulse_t, pulse_high, pulse_low in self.partial_pulses:
-                        if float(t - pulse_t) > CPU_LOAD_PERIOD:
-                            trim_idx += 1
-                        else:
-                            break
-
-                    self.partial_pulses = self.partial_pulses[trim_idx:]
-                    for pulse_t, pulse_high, pulse_low in self.partial_pulses:
-                        partial_sum_high += float(pulse_high)
-                        partial_sum_low += float(pulse_low)
-
-                    # local_cpu_load = 100 * partial_sum_high / ((partial_sum_high + partial_sum_low) if partial_sum_high < CPU_LOAD_PERIOD else CPU_LOAD_PERIOD)
-                    local_cpu_load = 100 * partial_sum_high / (partial_sum_high + partial_sum_low)
-                    # local_cpu_load = 100 * partial_sum_high / CPU_LOAD_PERIOD
-                    if self.local_cpu_load_max < local_cpu_load:
-                        self.local_cpu_load_max = local_cpu_load
-                        self.max_ts = t
-                    if self.local_cpu_load_min - 1e-6 > local_cpu_load:
-                        self.local_cpu_load_min = local_cpu_load
-                        self.min_ts = t
-                    self.local_cpu_load_num += 1
-                    self.local_cpu_load_sum += local_cpu_load
-
-    # This method is called after all the relevant data has been passed to `process_data`
-    # It returns a dictionary of the request_measurements values
+    # 所有資料處理完後呼叫，回傳 requested_measurements 的值
     def measure(self):
         values = {}
+        req = self.requested_measurements
 
-        if AVG_CPU_LOAD in self.requested_measurements:
-            # At least one full period is needed to calculate average CPU load
-            if self.total_low_pulse_length is not None:
-                # If first transition type was a rising edge (i.e. boolean TRUE), then the CPU load will be the
-                # total first pulse type length divided by the total length of all complete periods combined
-                values[AVG_CPU_LOAD] = 100 * (float(self.total_high_pulse_length) / float(self.total_high_pulse_length + self.total_low_pulse_length))
+        # 至少一個完整週期才有平均負載
+        total = self.total_high + self.total_low
+        if AVG_CPU_LOAD in req and total > 0:
+            values[AVG_CPU_LOAD] = 100.0 * self.total_high / total
 
-        if self.local_cpu_load_max != 0.0:
-            if MAX_CPU_LOAD in self.requested_measurements:
-                values[MAX_CPU_LOAD] = self.local_cpu_load_max
-            if MAX_TIMESTAMP in self.requested_measurements:
-                values[MAX_TIMESTAMP] = float(self.max_ts - self.first_transition_time)
-        if self.local_cpu_load_min != 100.0:
-            if MIN_CPU_LOAD in self.requested_measurements:
-                values[MIN_CPU_LOAD] = self.local_cpu_load_min
-            if MIN_TIMESTAMP in self.requested_measurements:
-                values[MIN_TIMESTAMP] = float(self.min_ts - self.first_transition_time)
-
+        for suffix, window in self.windows:
+            if window.max_load is None:
+                continue                # 範圍比視窗短，沒有值
+            k_max, k_min, k_ts_max, k_ts_min = _window_keys(suffix)
+            for key, value in ((k_max, window.max_load), (k_min, window.min_load),
+                               (k_ts_max, window.max_ts), (k_ts_min, window.min_ts)):
+                if key in req:
+                    values[key] = value
         return values

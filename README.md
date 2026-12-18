@@ -267,18 +267,32 @@ Anomaly 判斷條件：
 ## CPU Load Capture
 
 Logic2 的 Digital Measurement 擴充 (fork 自 CPU load analyzer)。
-在波形上選取一段範圍 (Measurement)，對一個數位通道計算 high 時間比例，訊號 high 代表 CPU 忙碌：
+在波形上選取一段範圍 (Measurement)，對一個數位通道計算 high 時間比例，訊號 high 代表 CPU 忙碌。
 
 | Metric | 說明 |
 |---|---|
 | Avg CPU Load (%) | 範圍內所有完整週期的 high 時間 / (high + low) |
-| Max CPU Load (%) | 局部 (`CPU_LOAD_PERIOD` 視窗內) 負載的最大值 |
-| Min CPU Load (%) | 局部負載的最小值 |
-| Max Load Time Position (s) | 最大負載發生的時間 (相對於範圍內第一個上升緣) |
-| Min Load Time Position (s) | 最小負載發生的時間 |
+| Max CPU Load (1ms / 10ms / 100ms) (%) | 該長度滑動視窗負載的最大值 |
+| Min CPU Load (1ms / 10ms / 100ms) (%) | 該長度滑動視窗負載的最小值 |
+| Max Load Time Position (1ms / 10ms / 100ms) (s) | 最大負載視窗的結束時間 (相對於範圍內第一個上升緣) |
+| Min Load Time Position (1ms / 10ms / 100ms) (s) | 最小負載視窗的結束時間 |
 
-- 從範圍內第一個上升緣開始計算。
-- 局部負載的視窗長度由 `HighLevelAnalyzer.py` 的 `CPU_LOAD_PERIOD` (秒) 決定。
+視窗負載的計算方式：
+
+- 以上升緣為週期邊界 (一個週期 = high + 接著的 low)，從範圍內第一個上升緣開始計算。
+- 每到一個上升緣，把「結束於最近 W 秒內的完整週期」加總：負載 = Σhigh / Σ(high + low)。
+- 量測範圍需大於 W，該視窗的 Max / Min 才會出現 (例如範圍只有 50 ms 時不會有 100 ms 的值)。
+- 視窗長度定義在 `HighLevelAnalyzer.py` 的 `CPU_LOAD_WINDOWS`；修改時 `extension.json` 的 metrics 也要一起改。
+
+**訊號是 low = 忙碌時**：用 100% 減去量測值，且最大 / 最小要對調：
+
+| 想要的值 (low 忙碌) | 換算 |
+|---|---|
+| 平均負載 | 100 − Avg |
+| 最大負載 / 發生時間 | 100 − **Min**，時間取 **Min** Load Time Position |
+| 最小負載 / 發生時間 | 100 − **Max**，時間取 **Max** Load Time Position |
+
+平均值完全相等；視窗值因週期邊界從上升緣變成下降緣，最多差一個週期的量 (以 100 µs 週期實測：1 ms 視窗差 ≤ 0.12%，10 / 100 ms 視窗差 ≤ 0.02%)。
 
 ---
 
@@ -312,6 +326,7 @@ Logic2 的 Digital Measurement 擴充 (fork 自 CPU load analyzer)。
 4. 新增 **CPU Load Capture** (Digital Measurement)。
 5. HLA 擴充名稱改為 **IIC Latency Capture**。
 6. Output file 留空改為 **不輸出檔案** (原本留空會寫到 `D:\total_periods.txt`)。
+7. CPU Load Capture 的 Max / Min 改為 1 ms / 10 ms / 100 ms 三種滑動視窗 (原本視窗 1 ns，等於逐週期計算)。
 
 ### Ver.01.00
 1. Capture-Mode：每筆交易一個 frame，分類為 I2C_Write / I2C_Read / I2C_WriteRead，附 duration / gap / period / turnaround。

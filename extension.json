@@ -2,7 +2,7 @@
   "name": "IIC Latency Capture",
   "apiVersion": "1.0.0",
   "author": "Chengyu Chen",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "I2C transaction timing (Write / Read / WriteRead), Cmd ID and clock stretch capture",
   "extensions": {
     "IIC Latency Capture": {
@@ -13,11 +13,19 @@
       "type": "DigitalMeasurement",
       "entryPoint": "HighLevelAnalyzer.CpuLoadMeasurer",
       "metrics": {
-        "cpu_load_avg": { "name": "Avg CPU Load", "notation": "CPU<sub>total.avg</sub>", "units": "%" },
-        "cpu_load_max": { "name": "Max CPU Load", "notation": "CPU<sub>single.max</sub>", "units": "%" },
-        "cpu_load_min": { "name": "Min CPU Load", "notation": "CPU<sub>single.min</sub>", "units": "%" },
-        "ts_max": { "name": "Max Load Time Position", "notation": "CPU<sub>max</sub>@T", "units": "s" },
-        "ts_min": { "name": "Min Load Time Position", "notation": "CPU<sub>min</sub>@T", "units": "s" }
+        "cpu_load_avg": { "name": "Avg CPU Load", "notation": "CPU<sub>avg</sub>", "units": "%" },
+        "cpu_load_max_1ms": { "name": "Max CPU Load (1ms)", "notation": "CPU<sub>1ms.max</sub>", "units": "%" },
+        "cpu_load_min_1ms": { "name": "Min CPU Load (1ms)", "notation": "CPU<sub>1ms.min</sub>", "units": "%" },
+        "ts_max_1ms": { "name": "Max Load Time Position (1ms)", "notation": "CPU<sub>1ms.max</sub>@T", "units": "s" },
+        "ts_min_1ms": { "name": "Min Load Time Position (1ms)", "notation": "CPU<sub>1ms.min</sub>@T", "units": "s" },
+        "cpu_load_max_10ms": { "name": "Max CPU Load (10ms)", "notation": "CPU<sub>10ms.max</sub>", "units": "%" },
+        "cpu_load_min_10ms": { "name": "Min CPU Load (10ms)", "notation": "CPU<sub>10ms.min</sub>", "units": "%" },
+        "ts_max_10ms": { "name": "Max Load Time Position (10ms)", "notation": "CPU<sub>10ms.max</sub>@T", "units": "s" },
+        "ts_min_10ms": { "name": "Min Load Time Position (10ms)", "notation": "CPU<sub>10ms.min</sub>@T", "units": "s" },
+        "cpu_load_max_100ms": { "name": "Max CPU Load (100ms)", "notation": "CPU<sub>100ms.max</sub>", "units": "%" },
+        "cpu_load_min_100ms": { "name": "Min CPU Load (100ms)", "notation": "CPU<sub>100ms.min</sub>", "units": "%" },
+        "ts_max_100ms": { "name": "Max Load Time Position (100ms)", "notation": "CPU<sub>100ms.max</sub>@T", "units": "s" },
+        "ts_min_100ms": { "name": "Min Load Time Position (100ms)", "notation": "CPU<sub>100ms.min</sub>@T", "units": "s" }
       }
     }
   }
