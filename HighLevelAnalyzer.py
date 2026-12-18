@@ -13,11 +13,11 @@
 #                     並附上交易長度 (duration)、與前一筆交易的間隔 (gap / period)、
 #                     WriteRead 的 repeated START 轉換時間 (turnaround)。
 #    Diagnosis-Mode : 每筆交易輸出一個 hi2c frame，顯示 address 與所有 data byte。
-#    Update-Mode    : 保留，目前不輸出 frame (仍會寫檔)。
+#    Update-Mode    : 保留，目前不輸出 frame (有設定輸出檔時仍會寫檔)。
 #
 #  輸出檔：
-#    不論哪種模式，每筆交易都會以 CSV 格式寫入輸出檔 (預設 D:\total_periods.txt)，
-#    方便之後用 Excel 統計。
+#    設定 Output file 路徑後，不論哪種模式，每筆交易都會以 CSV 格式寫入該檔案
+#    (例如 D:\total_periods.txt)，方便之後用 Excel 統計；路徑留空則不輸出檔案。
 #
 #  時間定義 (單位皆為 us)：
 #
@@ -71,8 +71,8 @@ from saleae.analyzers import (HighLevelAnalyzer, AnalyzerFrame, StringSetting, C
                               NumberSetting)
 # 版本號，會寫入輸出檔表頭，發版時請與 extension.json 的 version 一起更新
 VERSION = '01.01'
-# 使用者未指定輸出檔路徑時使用的預設檔案
-DEFAULT_OUTPUT_FILE = r'D:\total_periods.txt'
+# 設定畫面上提示的輸出檔範例路徑 (路徑留空 = 不輸出檔案)
+EXAMPLE_OUTPUT_FILE = r'D:\total_periods.txt'
 # 自動偵測 SCL 時，還沒看到任何 byte frame 前暫用的值 (kHz)
 DEFAULT_SCL_KHZ = 400
 
@@ -222,7 +222,7 @@ class Hla(HighLevelAnalyzer):
     # ---- 使用者可在 Logic2 HLA 設定視窗調整的參數 ----
     # 注意：變數名稱 (my_string_setting / my_choices_setting) 是設定的識別 key，
     #       透過 MCP / Automation API 加入 HLA 時要用這個名字，改名會讓舊設定失效。
-    my_string_setting = StringSetting(label=f'Output file (empty = {DEFAULT_OUTPUT_FILE})')
+    my_string_setting = StringSetting(label=f'Output file (empty = no file, e.g. {EXAMPLE_OUTPUT_FILE})')
     my_choices_setting = ChoicesSetting(choices=(MODE_CAPTURE, MODE_DIAGNOSIS, MODE_UPDATE),
                                         label='Mode')
     # 正常的 SCL 頻率 (kHz)，用來推算 clock stretch；未設定或 0 時由波形自動偵測
@@ -266,32 +266,34 @@ class Hla(HighLevelAnalyzer):
         # ---- 開啟輸出檔 ----
         # 只在初始化時開一次 (覆寫舊內容)，之後每筆交易寫入後 flush，
         # 這樣即使 Logic2 沒有正常結束 HLA，資料也已經寫進檔案。
-        self.file_path = (self.my_string_setting or '').strip() or DEFAULT_OUTPUT_FILE
+        # 路徑留空 = 不輸出檔案，只在波形 / Data Table 上產生 frame。
+        self.file_path = (self.my_string_setting or '').strip()
         self.file = None
-        try:
-            folder = os.path.dirname(self.file_path)
-            if folder and not os.path.isdir(folder):
-                os.makedirs(folder, exist_ok=True)
-            self.file = open(self.file_path, 'w', encoding='utf-8')
-            # 表頭
-            self.file.write('/******************\n')
-            self.file.write('*I2C Smart Capture*\n')
-            self.file.write(f'*****Ver.{VERSION}*****\n')
-            self.file.write('******************/\n')
-            # CSV 欄位名稱
-            self.file.write('No,Type,Addr,CmdID,RelStart(s),Duration(us),Gap(us),Period(us),'
-                            'Turnaround(us),StretchTotal(us),StretchMax(us),StretchCount,'
-                            'WriteData,ReadData,AddrNACK,SCL(kHz)\n')
-            self.file.flush()
-        except OSError as e:
-            # 無法寫檔 (路徑不存在、權限不足、檔案被 Excel 鎖住...) 時不要讓 HLA 當掉，
-            # 只是不輸出檔案，波形上的 frame 仍照常產生。
-            print(f'Cannot open output file {self.file_path}: {e}')
-            self.file = None
+        if self.file_path:
+            try:
+                folder = os.path.dirname(self.file_path)
+                if folder and not os.path.isdir(folder):
+                    os.makedirs(folder, exist_ok=True)
+                self.file = open(self.file_path, 'w', encoding='utf-8')
+                # 表頭
+                self.file.write('/******************\n')
+                self.file.write('*I2C Smart Capture*\n')
+                self.file.write(f'*****Ver.{VERSION}*****\n')
+                self.file.write('******************/\n')
+                # CSV 欄位名稱
+                self.file.write('No,Type,Addr,CmdID,RelStart(s),Duration(us),Gap(us),Period(us),'
+                                'Turnaround(us),StretchTotal(us),StretchMax(us),StretchCount,'
+                                'WriteData,ReadData,AddrNACK,SCL(kHz)\n')
+                self.file.flush()
+            except OSError as e:
+                # 無法寫檔 (路徑不存在、權限不足、檔案被 Excel 鎖住...) 時不要讓 HLA 當掉，
+                # 只是不輸出檔案，波形上的 frame 仍照常產生。
+                print(f'Cannot open output file {self.file_path}: {e}')
+                self.file = None
 
         # 印到 Logic2 的 HLA Terminal，方便確認目前設定
         scl_text = 'auto' if self.scl_auto else f'{setting_khz:g}kHz'
-        print('Settings:', self.mode, self.file_path, f'SCL={scl_text}')
+        print('Settings:', self.mode, self.file_path or '(no output file)', f'SCL={scl_text}')
         print('Author   : Chengyu Chen ')
         print(f'Version  : Ver.{VERSION} ')
 

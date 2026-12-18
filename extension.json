@@ -2,7 +2,7 @@
   "name": "IIC Latency Capture",
   "apiVersion": "1.0.0",
   "author": "Chengyu Chen",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "I2C transaction timing (Write / Read / WriteRead), Cmd ID and clock stretch capture",
   "extensions": {
     "IIC Latency Capture": {

@@ -52,13 +52,13 @@ Saleae Logic2 擴充套件，包含兩個功能：
 
 1. 先加入 Logic2 內建的 **I2C** Analyzer，設定正確的 SDA / SCL 通道。
 2. 再加入 **IIC Latency Capture**，Input Analyzer 選擇上一步的 I2C Analyzer。
-3. 依需求調整下列設定。分析完成後，輸出檔即為完整的交易清單。
+3. 依需求調整下列設定。有設定 Output file 時，分析完成後輸出檔即為完整的交易清單。
 
 ### 設定
 
 | 設定 | 預設 | 說明 |
 |---|---|---|
-| Output file | 空白 = `D:\total_periods.txt` | 輸出 CSV 路徑。資料夾不存在會自動建立；無法開檔時 HLA 仍正常執行，只是不寫檔 |
+| Output file | 空白 = **不輸出檔案** | 輸出 CSV 路徑，例如 `D:\total_periods.txt`。資料夾不存在會自動建立；留空或無法開檔時 HLA 仍正常執行，只是不寫檔 (frame 照常顯示在波形與 Data Table) |
 | Mode | `Capture-Mode` | 見 [模式](#模式) |
 | SCL frequency kHz | `0` = 自動偵測 | 推算 clock stretch 用的 SCL 頻率。**建議維持 0**，見 [SCL 自動偵測](#scl-自動偵測) |
 
@@ -67,7 +67,7 @@ Saleae Logic2 擴充套件，包含兩個功能：
 
 ### 模式
 
-| 模式 | 波形上的輸出 | 寫檔 |
+| 模式 | 波形上的輸出 | 寫檔 (有設定 Output file 時) |
 |---|---|---|
 | **Capture-Mode** | 每筆交易一個 frame，type 為 `I2C_Write` / `I2C_Read` / `I2C_WriteRead`，附帶下表欄位 | ✔ |
 | **Diagnosis-Mode** | 每筆交易一個 `hi2c` frame，顯示 address 與所有 data byte | ✔ |
@@ -183,7 +183,7 @@ Warning: SCL setting 100kHz, but transaction No.1 looks like 390kHz; clock stret
 
 ### 輸出檔 (CSV)
 
-HLA 初始化時開檔 (覆寫舊內容)，每完成一筆交易寫一行並 flush，Logic2 未正常結束 HLA 時資料也不會遺失。
+只有在 Output file 設定了路徑時才會輸出。HLA 初始化時開檔 (覆寫舊內容)，每完成一筆交易寫一行並 flush，Logic2 未正常結束 HLA 時資料也不會遺失。
 檔案開頭有 4 行版本標頭，之後為 CSV：
 
 ```
@@ -311,6 +311,7 @@ Logic2 的 Digital Measurement 擴充 (fork 自 CPU load analyzer)。
    原本的摘要資訊移到 **Info** 工作表。
 4. 新增 **CPU Load Capture** (Digital Measurement)。
 5. HLA 擴充名稱改為 **IIC Latency Capture**。
+6. Output file 留空改為 **不輸出檔案** (原本留空會寫到 `D:\total_periods.txt`)。
 
 ### Ver.01.00
 1. Capture-Mode：每筆交易一個 frame，分類為 I2C_Write / I2C_Read / I2C_WriteRead，附 duration / gap / period / turnaround。
